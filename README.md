@@ -1,3 +1,5 @@
+![Sablin PC Detector logo](assets/logo-256.png)
+
 # Sablin PC Detector
 
 Sablin PC Detector is the open-source desktop companion for the [Sablin Index model picker](https://sablin.tech/index). It fills in the hardware fields used to recommend builds of open-weight AI models.
