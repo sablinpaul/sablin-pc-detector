@@ -1,0 +1,170 @@
+name: Windows signing
+
+on:
+  push:
+    tags: ['v*', '!v*-*']
+  workflow_dispatch:
+    inputs:
+      test_version:
+        description: Numeric product version for a test-only signing request
+        required: true
+        default: '0.1.0'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-signing-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CGO_ENABLED: '0'
+  GOTOOLCHAIN: local
+
+jobs:
+  sign:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    environment: ${{ github.event_name == 'push' && 'signpath-production' || 'signpath-test' }}
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.verified-artifact.outputs.artifact-id }}
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - name: Validate release mode and signing configuration
+        id: release
+        shell: pwsh
+        env:
+          TEST_VERSION: ${{ inputs.test_version }}
+          HAS_SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          SIGNPATH_EXPECTED_SIGNER_SUBJECT: ${{ vars.SIGNPATH_EXPECTED_SIGNER_SUBJECT }}
+        run: |
+          $semver = '(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)'
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+              if ($env:GITHUB_REF_TYPE -ne 'tag' -or $env:GITHUB_REF_NAME -cnotmatch "\Av$semver\z") {
+                  throw 'Production signing requires an exact vX.Y.Z tag.'
+              }
+              $version = $env:GITHUB_REF_NAME.Substring(1)
+          } elseif ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:TEST_VERSION -cmatch "\A$semver\z") {
+              $version = $env:TEST_VERSION
+          } else {
+              throw 'Test signing requires a numeric X.Y.Z version.'
+          }
+          if ($env:HAS_SIGNPATH_TOKEN -ne 'true') { throw 'Set the environment secret SIGNPATH_API_TOKEN.' }
+          foreach ($setting in @(
+              'SIGNPATH_ORGANIZATION_ID', 'SIGNPATH_PROJECT_SLUG', 'SIGNPATH_SIGNING_POLICY_SLUG',
+              'SIGNPATH_ARTIFACT_CONFIGURATION_SLUG', 'SIGNPATH_EXPECTED_SIGNER_SUBJECT'
+          )) {
+              if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($setting))) {
+                  throw "Set the environment variable $setting."
+              }
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Record source commit
+        id: source
+        shell: pwsh
+        run: |
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: go test ./...
+      - name: Build Windows signing inputs
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: python build.py --output signing-input --version $env:VERSION
+      - name: Upload the two unsigned files for SignPath
+        id: unsigned-artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signpath-input-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            signing-input/windows-amd64.exe
+            signing-input/windows-arm64.exe
+          if-no-files-found: error
+          retention-days: 7
+      - name: Submit SignPath request
+        id: signpath
+        uses: SignPath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.unsigned-artifact.outputs.artifact-id }}
+          parameters: |
+            version: ${{ toJSON(steps.release.outputs.version) }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: '3600'
+          output-artifact-directory: ${{ runner.temp }}/signpath-result
+      - name: Verify the signed Windows files and compute fresh SHA-256
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          EXPECTED_SUBJECT: ${{ vars.SIGNPATH_EXPECTED_SIGNER_SUBJECT }}
+          TEST_CERTIFICATE: ${{ github.event_name == 'workflow_dispatch' && vars.SIGNPATH_TEST_CERTIFICATE_BASE64 || '' }}
+        run: |
+          $arguments = @{
+              Source = Join-Path $env:RUNNER_TEMP 'signpath-result'
+              Destination = 'verified-windows'
+              ExpectedSubject = $env:EXPECTED_SUBJECT
+              ExpectedVersion = $env:VERSION
+          }
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+              $arguments.TestSigning = $true
+              $arguments.TestCertificateBase64 = $env:TEST_CERTIFICATE
+          }
+          ./.signpath/verify-windows.ps1 @arguments
+      - name: Upload verified files
+        id: verified-artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ github.event_name == 'workflow_dispatch' && 'test-signed-windows' || 'production-signed-windows' }}-${{ steps.release.outputs.version }}-${{ github.run_attempt }}
+          path: verified-windows/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact-id }}
+          path: release-assets
+          merge-multiple: true
+      - name: Publish signed Windows release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_COMMIT: ${{ needs.sign.outputs.commit }}
+        working-directory: release-assets
+        run: |
+          [[ "$BUILD_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" == "$BUILD_COMMIT" ]]
+          sha256sum --check --strict SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            --notes "[Code signing policy](https://github.com/$GH_REPO/blob/$GITHUB_REF_NAME/CODE_SIGNING.md)." \
+            windows-amd64.exe windows-arm64.exe SHA256SUMS.txt

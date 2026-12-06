@@ -1,0 +1,124 @@
+name: Unsigned preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing preview tag (for example v0.1.0-preview.1)
+        required: true
+        type: string
+      publish_preview:
+        description: Publish an explicitly labelled unsigned GitHub prerelease
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  CGO_ENABLED: '0'
+  GOTOOLCHAIN: local
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    outputs:
+      artifact-id: ${{ steps.preview-artifact.outputs.artifact-id }}
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - name: Validate preview tag
+        shell: pwsh
+        env:
+          PREVIEW_TAG: ${{ inputs.tag }}
+        run: |
+          if ($env:PREVIEW_TAG -cnotmatch '\Av(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-preview\.[1-9][0-9]*\z') {
+              throw 'Select an existing vX.Y.Z-preview.N tag.'
+          }
+          "BUILD_VERSION=$($env:PREVIEW_TAG.Substring(1))" >> $env:GITHUB_ENV
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Record source commit
+        id: source
+        shell: pwsh
+        run: |
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: go test ./...
+      - name: Build preview
+        shell: pwsh
+        run: python build.py --output preview-input --version $env:BUILD_VERSION --preview-macos
+      - name: Stage explicitly named unsigned preview files
+        shell: pwsh
+        run: |
+          $names = [ordered]@{
+              'windows-amd64.exe' = 'windows-amd64-unsigned-preview.exe'
+              'windows-arm64.exe' = 'windows-arm64-unsigned-preview.exe'
+              'linux-amd64.tar.gz' = 'linux-amd64-unsigned-preview.tar.gz'
+              'linux-arm64.tar.gz' = 'linux-arm64-unsigned-preview.tar.gz'
+              'macos-universal-preview.zip' = 'macos-universal-unsigned-preview.zip'
+          }
+          $null = New-Item -ItemType Directory -Path preview-output
+          $lines = foreach ($source in $names.Keys) {
+              $dest = $names[$source]
+              $target = Join-Path preview-output $dest
+              Copy-Item -LiteralPath (Join-Path preview-input $source) -Destination $target
+              $hash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash *$dest"
+          }
+          $manifest = Join-Path (Get-Location).Path 'preview-output/SHA256SUMS-preview.txt'
+          [IO.File]::WriteAllText($manifest, ($lines -join "`n") + "`n", [Text.Encoding]::ASCII)
+      - name: Upload unsigned preview for review
+        id: preview-artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-preview-${{ inputs.tag }}-${{ github.run_attempt }}
+          path: preview-output/
+          if-no-files-found: error
+
+  publish:
+    if: inputs.publish_preview
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: preview-publish
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: release-assets
+          merge-multiple: true
+      - name: Publish explicitly labelled prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          BUILD_COMMIT: ${{ needs.build.outputs.commit }}
+        working-directory: release-assets
+        run: |
+          [[ "$BUILD_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)" == "$BUILD_COMMIT" ]]
+          sha256sum --check --strict SHA256SUMS-preview.txt
+          gh release create "$RELEASE_TAG" --verify-tag --prerelease --latest=false \
+            --title "Unsigned preview $RELEASE_TAG" \
+            --notes "Testing build. Windows files are unsigned, and the macOS preview is not notarized. [Code signing policy](https://github.com/$GH_REPO/blob/$RELEASE_TAG/CODE_SIGNING.md)." \
+            windows-amd64-unsigned-preview.exe windows-arm64-unsigned-preview.exe \
+            linux-amd64-unsigned-preview.tar.gz linux-arm64-unsigned-preview.tar.gz \
+            macos-universal-unsigned-preview.zip SHA256SUMS-preview.txt
